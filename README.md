@@ -36,6 +36,42 @@ The full grid (2K, 8K and 16K prompts, first and repeat) is in [`results/kv_tier
 - Warm EBS was not run, because it takes the same page-cache path as warm NVMe.
 - This is a single node with one request at a time. Concurrency, and gp3 with provisioned throughput, are next.
 
+## Lab 2: what does splitting prefill and decode cost?
+
+**Question:** In disaggregated serving, one GPU computes the prompt (prefill) and another generates the answer (decode). The KV cache has to move between them. How much time does that hop add, and what limits it?
+
+**Setup:** two AWS g6.xlarge (1x L4 each), same AZ, 10 Gb/s network, plain TCP (no RDMA, no GPUDirect). vLLM 0.31.0 with NixlConnector (NIXL 1.4.1, UCX over TCP), `kv_role kv_both` on both nodes, vLLM's `toy_proxy_server.py` in front. Same model and client as Lab 1 (`client/ttft_bench.py --url ...`). Each prompt is sent twice: "first", then "repeat".
+
+### Results: TTFT for a 16K-token prompt (0.93 GB of KV in BF16)
+
+| Run | KV dtype | Attention kernel | TTFT first / repeat | Added by the split |
+|---|---|---|---|---|
+| colocated | BF16 | FLASH_ATTN | 4,900 / 4,910 ms | - |
+| split (P -> D) | BF16 | FLASH_ATTN | 7,120 / 8,090 ms | +2.2 to 3.2 s (+45-65%) |
+| colocated | BF16 | TRITON_ATTN | 6,650 / 6,650 ms | - (kernel control) |
+| colocated | FP8 | TRITON_ATTN | 6,410 / 6,420 ms | - |
+| split (P -> D) | FP8 | TRITON_ATTN | 7,640 / 8,520 ms | +1.2 to 2.1 s (+19-33%) |
+
+2K and 8K rows are in [`results/kv_pd_l4.csv`](results/kv_pd_l4.csv). Rows tagged `-invalid` are runs where the requested attention backend was silently ignored; they are kept for the record and excluded above.
+
+### What it shows
+
+- **The network link was not the limit.** `iperf3` measured 9.94 Gb/s with 4 flows and 4.96 Gb/s on a single flow (AWS caps a single flow at about 5 Gb/s). The KV transfer sustained only about 300 MB/s (2.4 Gb/s): `sar` on the decode node saw 216-432 MB/s received, and `nvidia-smi dmon` on the prefill node saw 245-527 MB/s of PCIe transmit with the GPU at about 8% SM use.
+- **The copies were the limit.** Without RDMA, each KV block is staged GPU -> host memory -> TCP socket -> host memory -> GPU. That path, not the NIC, sets the rate.
+- **Against Lab 1's break-even.** Lab 1 found that reloading KV beats recomputing it above about 196 MB/s. This TCP path runs at about 1.5x that rate, so used as a remote KV reload tier it would only just beat recomputing.
+- **FP8 KV halves the bytes and roughly halves the added time.** But on the L4, FP8 KV forced the Triton attention kernel, which is 36% slower at prefill than FLASH_ATTN here. Total TTFT with FP8 did not drop; the transfer cost did.
+- **The fabric sets the tax (line-rate estimates, 0.94 GB ÷ link speed).** TCP measured 2,220 ms; RDMA at 10 Gb/s ~780 ms; RDMA at 400 Gb/s ~19 ms; NVLink in one rack ~1 ms. On a GPU prefix-cache hit (111 ms reload, Lab 1) the hop is 95% of TTFT over TCP, ~88% at 10 Gb/s RDMA, ~15% at 400 Gb/s, ~1% on NVLink. Real paths run below line rate, as the TCP result shows.
+- **Why disaggregate at all, and what it implies for sizing.** Splitting is done so decode GPUs never stall behind long prefills and the two phases scale separately, not to speed up a single request. The KV hop is the tax. To keep it under 10% of TTFT at 16K, the path must deliver about 1.9 GB/s of KV per in-flight request (0.93 GB in 0.49 s; estimate), about 6x what TCP staging delivered here, and that need multiplies with concurrent requests. This lab prices the cost only. The client stops at the first token, so decode speed (time per output token) and the benefit under mixed load are not measured; that needs concurrent users (Lab 3).
+- **The added time is transfer time.** Fitting the BF16 first-request deltas at 2K, 8K and 16K gives about 2.3 s per GB of KV moved plus about 0.1 s fixed (estimate). Effective rate: 0.93 GB in 2.22 s ≈ 420 MB/s (first), in 3.18 s ≈ 290 MB/s (repeat), matching `sar` on the decode node. FP8 shows a larger fixed part (about 0.4 s). Likely limit: UCX over TCP stages GPU memory through host bounce buffers with CPU-driven copies on a 4-vCPU instance; CPU was not captured, so this is a hypothesis (add `mpstat` next time).
+
+### Caveats
+
+- Prefix caching was off (`--no-enable-prefix-caching`), so "first" and "repeat" are two samples of the same cold path (full prefill on P, then the hop), not a cache hit. This keeps the hop the only variable; the hop size does not depend on P's cache, since P ships all KV unless D already holds the prefix. Production setups leave prefix caching on; Lab 3 will keep it on and control hits with unique vs shared-prefix prompts.
+- Single request at a time, one P and one D node. Concurrency is the next lab.
+- The split "repeat" is about 0.9 s slower than "first" at 16K, in both BF16 and FP8. Not yet explained.
+- vLLM ran with `VLLM_USE_FLASHINFER_SAMPLER=0` (FlashInfer JIT failure, as in Lab 1). FP8 on the L4 defaults to the FlashInfer attention backend, which also failed to JIT-compile, so FP8 runs use `--attention-backend TRITON_ATTN`. The `VLLM_ATTENTION_BACKEND` environment variable is ignored in vLLM 0.31.
+- The natural next step is RDMA (EFA with GPUDirect), which on AWS needs g6.8xlarge or larger.
+
 ## Reproduce
 
 See [RUNBOOK.md](RUNBOOK.md) for the exact commands. In short: launch a g6.xlarge with the AWS Deep Learning AMI, install vLLM and LMCache, then for each tier start an LMCache server and vLLM, and run `python client/ttft_bench.py --tier <name>`. Results are appended to `~/results.csv`.
@@ -45,5 +81,6 @@ See [RUNBOOK.md](RUNBOOK.md) for the exact commands. In short: launch a g6.xlarg
 ```
 client/ttft_bench.py      TTFT client (streams one token, records time to first token)
 results/kv_tiers_l4.csv   all runs: tier, prompt tokens, first/repeat, TTFT in ms
+results/kv_pd_l4.csv      Lab 2: colocated vs split (P/D) TTFT
 RUNBOOK.md                setup and per-tier commands as actually run
 ```
